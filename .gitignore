@@ -1,0 +1,36 @@
+# Environment & secrets
+.env
+!.env.example
+
+# Output data (contains agent IDs, eval IDs, response IDs)
+test_run_results.json
+eval_data.jsonl
+eval_results_detailed.json
+batch_eval_results.json
+product_review_summary.json
+tool_eval_results.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
