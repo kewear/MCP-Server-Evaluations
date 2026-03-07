@@ -96,11 +96,50 @@ TOOL_DEFINITIONS = [
 ]
 
 
+_mcp_session_id = None
+
+
+def _ensure_mcp_session():
+    """Initialize a Streamable HTTP session with the MCP server if needed."""
+    global _mcp_session_id
+    if _mcp_session_id:
+        return
+    init_payload = {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "eval-client", "version": "1.0"},
+        },
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-API-KEY": MCP_API_KEY,
+    }
+    resp = httpx.post(MCP_URL, json=init_payload, headers=headers, timeout=30)
+    resp.raise_for_status()
+    _mcp_session_id = resp.headers.get("mcp-session-id", "")
+    if not _mcp_session_id:
+        raise RuntimeError("MCP server did not return a session ID")
+    print(f"  MCP session initialized: {_mcp_session_id[:16]}...")
+
+
+def _reset_mcp_session():
+    """Force a new MCP session on the next tool call."""
+    global _mcp_session_id
+    _mcp_session_id = None
+
+
 def call_mcp_tool(tool_name: str, arguments: dict) -> str:
     """Call the real MCP server and return the result as a string."""
     if not MCP_API_KEY:
         # No API key — return simulated responses for evaluation
         return _simulate_tool_response(tool_name, arguments)
+
+    _ensure_mcp_session()
 
     payload = {
         "jsonrpc": "2.0",
@@ -112,9 +151,17 @@ def call_mcp_tool(tool_name: str, arguments: dict) -> str:
         "Content-Type": "application/json",
         "Accept": "application/json",
         "X-API-KEY": MCP_API_KEY,
+        "Mcp-Session-Id": _mcp_session_id,
     }
     try:
         resp = httpx.post(MCP_URL, json=payload, headers=headers, timeout=30)
+        # Retry once with a fresh session on 400 (session expired)
+        if resp.status_code == 400:
+            print(f"    MCP session expired, re-initializing...")
+            _reset_mcp_session()
+            _ensure_mcp_session()
+            headers["Mcp-Session-Id"] = _mcp_session_id
+            resp = httpx.post(MCP_URL, json=payload, headers=headers, timeout=30)
         resp.raise_for_status()
         return json.dumps(resp.json().get("result", resp.json()))
     except Exception as e:
@@ -187,9 +234,9 @@ def run_query(agent_id: str, query: str) -> dict:
     run = project_client.agents.runs.create(thread_id=thread.id, agent_id=agent_id)
 
     # Poll until completed, handling tool calls
-    max_iterations = 20
+    max_iterations = 40
     for _ in range(max_iterations):
-        time.sleep(1)
+        time.sleep(2)
         run = project_client.agents.runs.get(thread_id=thread.id, run_id=run.id)
 
         if run.status == "completed":
@@ -207,6 +254,8 @@ def run_query(agent_id: str, query: str) -> dict:
                 thread_id=thread.id, run_id=run.id, tool_outputs=tool_outputs
             )
         elif run.status in ("failed", "cancelled", "expired"):
+            error_info = getattr(run, "last_error", None)
+            print(f"  *** Run {run.status}: {error_info}")
             break
 
     # Get assistant response
@@ -269,6 +318,8 @@ results = []
 for category, queries in test_queries.items():
     for query in queries:
         print(f"\n[{category}] Running: {query[:60]}...")
+        # Brief pause between queries to avoid token rate limits
+        time.sleep(2)
         try:
             result = run_query(agent_id, query)
             result["category"] = category
