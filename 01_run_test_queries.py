@@ -12,13 +12,15 @@ Usage:
 import os
 import json
 import time
+import warnings
 import httpx
+from openai import AzureOpenAI
 from azure.ai.projects import AIProjectClient
-from azure.ai.agents.models import ToolOutput
-from azure.identity import DefaultAzureCredential
+from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from dotenv import load_dotenv
 
 load_dotenv()
+warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 MCP_URL = os.environ.get(
     "MCP_URL",
@@ -27,9 +29,17 @@ MCP_URL = os.environ.get(
 )
 MCP_API_KEY = os.environ.get("MCP_API_KEY", "")
 
+credential = DefaultAzureCredential()
 project_client = AIProjectClient(
     endpoint=os.environ["AZURE_AI_PROJECT"],
-    credential=DefaultAzureCredential(),
+    credential=credential,
+)
+oai = AzureOpenAI(
+    azure_endpoint=os.environ["AZURE_ENDPOINT"],
+    azure_ad_token_provider=get_bearer_token_provider(
+        credential, "https://cognitiveservices.azure.com/.default"
+    ),
+    api_version=os.environ.get("AZURE_API_VERSION", "2025-01-01-preview"),
 )
 
 EVAL_AGENT_NAME = "SalesManagementAgent-Eval"
@@ -206,12 +216,12 @@ def _simulate_tool_response(tool_name: str, arguments: dict) -> str:
 
 def find_or_create_eval_agent():
     """Find existing eval agent or create a new one."""
-    for a in project_client.agents.list_agents():
+    for a in oai.beta.assistants.list():
         if a.name == EVAL_AGENT_NAME:
             print(f"Using existing eval agent: {a.name} (ID: {a.id})")
             return a.id
 
-    agent = project_client.agents.create_agent(
+    agent = oai.beta.assistants.create(
         model="gpt-4.1",
         name=EVAL_AGENT_NAME,
         instructions=(
@@ -228,16 +238,16 @@ def find_or_create_eval_agent():
 
 def run_query(agent_id: str, query: str) -> dict:
     """Run a single query through the agent, handling tool calls."""
-    thread = project_client.agents.threads.create()
-    project_client.agents.messages.create(thread_id=thread.id, role="user", content=query)
+    thread = oai.beta.threads.create()
+    oai.beta.threads.messages.create(thread_id=thread.id, role="user", content=query)
 
-    run = project_client.agents.runs.create(thread_id=thread.id, agent_id=agent_id)
+    run = oai.beta.threads.runs.create(thread_id=thread.id, assistant_id=agent_id)
 
     # Poll until completed, handling tool calls
     max_iterations = 40
     for _ in range(max_iterations):
         time.sleep(2)
-        run = project_client.agents.runs.get(thread_id=thread.id, run_id=run.id)
+        run = oai.beta.threads.runs.retrieve(thread_id=thread.id, run_id=run.id)
 
         if run.status == "completed":
             break
@@ -247,10 +257,10 @@ def run_query(agent_id: str, query: str) -> dict:
             for tc in tool_calls:
                 args = json.loads(tc.function.arguments) if tc.function.arguments else {}
                 result = call_mcp_tool(tc.function.name, args)
-                tool_outputs.append(ToolOutput(tool_call_id=tc.id, output=result))
+                tool_outputs.append({"tool_call_id": tc.id, "output": result})
                 print(f"    Tool: {tc.function.name}({json.dumps(args)[:80]})")
 
-            project_client.agents.runs.submit_tool_outputs(
+            oai.beta.threads.runs.submit_tool_outputs(
                 thread_id=thread.id, run_id=run.id, tool_outputs=tool_outputs
             )
         elif run.status in ("failed", "cancelled", "expired"):
@@ -259,7 +269,7 @@ def run_query(agent_id: str, query: str) -> dict:
             break
 
     # Get assistant response
-    messages = list(project_client.agents.messages.list(thread_id=thread.id))
+    messages = list(oai.beta.threads.messages.list(thread_id=thread.id))
     assistant_response = ""
     for msg in messages:
         if msg.role == "assistant":
