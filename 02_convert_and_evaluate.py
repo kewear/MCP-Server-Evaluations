@@ -9,6 +9,8 @@ Usage:
 
 import os
 import json
+import warnings
+from openai import AzureOpenAI
 from azure.ai.projects import AIProjectClient
 from azure.ai.evaluation import (
     AIAgentConverter,
@@ -28,10 +30,11 @@ from azure.ai.evaluation import (
     ContentSafetyEvaluator,
     IndirectAttackEvaluator,
 )
-from azure.identity import DefaultAzureCredential
+from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from dotenv import load_dotenv
 
 load_dotenv()
+warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 # --- Setup ---
 credential = DefaultAzureCredential()
@@ -39,6 +42,15 @@ credential = DefaultAzureCredential()
 project_client = AIProjectClient(
     endpoint=os.environ["AZURE_AI_PROJECT"],
     credential=credential,
+)
+
+# AzureOpenAI client for Assistants API thread retrieval
+_oai = AzureOpenAI(
+    azure_endpoint=os.environ["AZURE_ENDPOINT"],
+    azure_ad_token_provider=get_bearer_token_provider(
+        credential, "https://cognitiveservices.azure.com/.default"
+    ),
+    api_version=os.environ.get("AZURE_API_VERSION", "2025-01-01-preview"),
 )
 
 azure_ai_project = os.environ["AZURE_AI_PROJECT"]
@@ -64,6 +76,72 @@ print(f"Converting {len(successful_runs)} successful runs...")
 
 # --- Convert threads to evaluation data ---
 converter = AIAgentConverter(project_client)
+
+# Patch the data retriever to use AzureOpenAI beta client (v2.0.0 compat)
+_retriever = converter._data_retriever
+
+def _get_run(thread_id, run_id):
+    return _oai.beta.threads.runs.retrieve(thread_id=thread_id, run_id=run_id)
+
+def _list_messages_chronological(thread_id):
+    return list(_oai.beta.threads.messages.list(
+        thread_id=thread_id, limit=_retriever._AI_SERVICES_API_MAX_LIMIT, order="asc"
+    ))
+
+def _list_run_ids_chronological(thread_id):
+    runs = _oai.beta.threads.runs.list(thread_id=thread_id, order="asc")
+    return [run.id for run in runs]
+
+def _list_run_steps_chronological(thread_id, run_id):
+    steps = list(_oai.beta.threads.runs.steps.list(
+        thread_id=thread_id, run_id=run_id,
+        limit=_retriever._AI_SERVICES_API_MAX_LIMIT, order="asc",
+        include=["step_details.tool_calls[*].file_search.results[*].content"],
+    ))
+    # Convert OpenAI SDK objects to dicts for AIAgentConverter compat
+    converted = []
+    for step in steps:
+        step_dict = step.model_copy()
+        if hasattr(step.step_details, "tool_calls"):
+            new_tool_calls = []
+            for tc in step.step_details.tool_calls:
+                tc_dict = tc.model_dump()
+                # Wrap as a simple namespace that supports both attribute and .get() access
+                new_tool_calls.append(_DictNamespace(tc_dict))
+            step_dict.step_details.tool_calls = new_tool_calls
+        converted.append(step_dict)
+    return converted
+
+
+class _DictNamespace:
+    """Wrapper that supports both attribute access and .get()/__getitem__ for SDK compat."""
+    def __init__(self, d):
+        self._d = d
+        for k, v in d.items():
+            if isinstance(v, dict):
+                setattr(self, k, _DictNamespace(v))
+            else:
+                setattr(self, k, v)
+
+    def get(self, key, default=None):
+        val = self._d.get(key, default)
+        if isinstance(val, dict):
+            return _DictNamespace(val)
+        return val
+
+    def __getitem__(self, key):
+        val = self._d[key]
+        if isinstance(val, dict):
+            return _DictNamespace(val)
+        return val
+
+    def __contains__(self, key):
+        return key in self._d
+
+_retriever._get_run = _get_run
+_retriever._list_messages_chronological = _list_messages_chronological
+_retriever._list_run_ids_chronological = _list_run_ids_chronological
+_retriever._list_run_steps_chronological = _list_run_steps_chronological
 
 eval_dataset = []
 for run_info in successful_runs:

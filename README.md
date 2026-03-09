@@ -119,12 +119,6 @@ python 03_batch_evaluate_to_foundry.py
 python 04_tool_eval_to_foundry.py
 ```
 
-> **Note:** Scripts 01 and 02 require `azure-ai-projects==1.0.0` (Assistants API). Scripts 03 and 04 require `azure-ai-projects>=2.0.0b4` (OpenAI Evals API). You may need to switch versions between runs:
-> ```bash
-> pip install azure-ai-projects==1.0.0    # for scripts 01 & 02
-> pip install azure-ai-projects>=2.0.0b4  # for scripts 03 & 04
-> ```
-
 ## Foundry Evaluator Mapping
 
 | Evaluator | Foundry Built-in Name | Type | Offline/Online |
